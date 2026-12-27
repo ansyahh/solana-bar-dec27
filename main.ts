@@ -45,7 +45,7 @@ const MAX_NAMES = 4;           // concentration: top four of seven
 const WEIGHT_CAP = 0.24;       // stay just under the 25% harness cap
 const DEADBAND = 0.05;         // ignore target drift under 5% of equity
 const MIN_ORDER_USD = 35;      // smaller rebalances only pay fees
-const MIN_HOLD_BARS = 4;       // hours before a trim/exit (stops exempt)
+const MIN_HOLD_BARS = 3;       // hours before a trim/exit (stops exempt)
 const HARD_STOP = 0.045;       // sell if value falls 4.5% below cost
 const TRAIL_STOP = 0.06;       // sell if price falls 6% from its held peak
 const COOLDOWN_BARS = 8;       // hours before re-entering a stopped name
@@ -63,7 +63,9 @@ const cooldownUntil = new Map<string, number>();
 let warmupBars = 0;
 let filledTrades = 0;
 let orderSeq = 0;
-let probe: { symbol: string; qtyRaw: bigint | null; sellAtSeq: number; buyId: string } | null = null;
+let probe: { symbol: string; qtyRaw: bigint | null; sellAtSeq: number; buyId: string; sellId: string | null } | null = null;
+const trailArmed = new Set<string>();
+let equityPeak = 0;
 
 // --------------------------------------------------------------- helpers
 
@@ -125,7 +127,7 @@ function scoreSymbol(symbol: string): Signal | null {
   // in a falling tape, three-hour bounces score well on momentum alone
   // and buying every one of them is how fees eat the account.
   const aboveTrend = series.length < 12 || price >= ema(series, 18);
-  if (!aboveTrend) score *= 0.55;
+  if (!aboveTrend) score = score > 0 ? score * 0.55 : score * 1.3;
   return {
     symbol, score, ret6: logRet(series, 6) ?? 0,
     ret12: logRet(series, 12) ?? 0, vol, price, aboveTrend,
@@ -185,10 +187,14 @@ for await (const line of rl) {
   for (const fill of fills) {
     if (fill.status !== "filled") {
       if (probe && fill.client_id === probe.buyId) probe = null;
+      // A rejected probe sell keeps the probe alive so it is retried on
+      // this bar instead of stranding the slice in the account.
+      if (probe && probe.sellId !== null && fill.client_id === probe.sellId) probe.sellId = null;
       continue;
     }
     filledTrades += 1;
     if (probe && fill.client_id === probe.buyId) probe.qtyRaw = BigInt(String(fill.qty));
+    if (probe && probe.sellId !== null && fill.client_id === probe.sellId) probe = null;
   }
 
   // Current holdings, valued at the latest close.
@@ -212,6 +218,7 @@ for await (const line of rl) {
     if (!held.has(symbol)) {
       heldSince.delete(symbol);
       peakWhileHeld.delete(symbol);
+      trailArmed.delete(symbol);
     }
   }
 
@@ -224,6 +231,7 @@ for await (const line of rl) {
     reply();
     continue;
   }
+  equityPeak = Math.max(equityPeak, equityUsd);
 
   // Score the universe.
   const signals: Signal[] = [];
@@ -235,18 +243,23 @@ for await (const line of rl) {
   const bySymbol = new Map(signals.map((s) => [s.symbol, s]));
 
   // --- probe bookkeeping: close a probe whose time is up ----------------
-  if (probe && seq >= probe.sellAtSeq) {
+  if (probe && seq >= probe.sellAtSeq && probe.sellId === null) {
     const position = held.get(probe.symbol);
-    if (position && probe.qtyRaw !== null && probe.qtyRaw > 0n) {
+    if (!position) {
+      probe = null; // already gone (e.g. a full exit sold it)
+    } else if (probe.qtyRaw !== null && probe.qtyRaw > 0n) {
       const qty = probe.qtyRaw < position.qtyRaw ? probe.qtyRaw : position.qtyRaw;
       if (qty > 0n) {
+        const sellId = nextId("probe-sell-");
         orders.push({
-          side: "sell", client_id: nextId("probe-sell-"), symbol: probe.symbol,
+          side: "sell", client_id: sellId, symbol: probe.symbol,
           qty: qty.toString(), max_slippage_bps: SELL_SLIP_BPS,
         });
+        probe.sellId = sellId; // cleared only when the fill is reported
+      } else {
+        probe = null;
       }
     }
-    probe = null;
   }
 
   // --- stops and signal exits -------------------------------------------
@@ -257,20 +270,34 @@ for await (const line of rl) {
     const peak = peakWhileHeld.get(symbol) ?? price;
     const age = seq - (heldSince.get(symbol) ?? seq);
     const hardStop = position.costUsd > 0 && position.valueUsd < position.costUsd * (1 - HARD_STOP);
-    const trailStop = peak > 0 && price < peak * (1 - TRAIL_STOP) && position.valueUsd > position.costUsd * 1.01;
-    const signalExit = signal !== undefined && signal.score < EXIT_SCORE && age >= 3;
+    // Trailing-stop latch: once a position has been up 3% the trail stays
+    // armed even if the gain later shrinks under 1% before the drop.
+    if (position.costUsd > 0 && position.valueUsd > position.costUsd * 1.03) trailArmed.add(symbol);
+    const trailStop = peak > 0 && price < peak * (1 - TRAIL_STOP) &&
+      (trailArmed.has(symbol) || position.valueUsd > position.costUsd * 1.01);
+    const signalExit = signal !== undefined && signal.score < EXIT_SCORE && age >= MIN_HOLD_BARS;
     if (hardStop || trailStop || signalExit) {
-      // A probe slice already being sold this bar must not be sold twice.
-      const alreadySelling = orders.some((o) => o.side === "sell" && o.symbol === symbol);
-      if (!alreadySelling) {
+      // A probe slice already being sold this bar must not be sold twice:
+      // upgrade that order to the whole position instead of adding a
+      // second sell for the same symbol.
+      const pending = orders.find((o) => o.side === "sell" && o.symbol === symbol);
+      if (pending && pending.side === "sell") {
+        pending.qty = position.qtyRaw.toString();
+      } else {
+        const exitId = nextId("exit-");
         orders.push({
-          side: "sell", client_id: nextId("exit-"), symbol,
+          side: "sell", client_id: exitId, symbol,
           qty: position.qtyRaw.toString(), max_slippage_bps: SELL_SLIP_BPS,
         });
+        // The full exit also sells any probe slice in this name; track it
+        // as the probe sell so a rejection retries instead of stranding.
+        if (probe && probe.symbol === symbol && probe.sellId === null) {
+          probe.sellId = exitId;
+          probe.sellAtSeq = Math.min(probe.sellAtSeq, seq);
+        }
       }
       exiting.add(symbol);
       cooldownUntil.set(symbol, seq + COOLDOWN_BARS);
-      if (probe && probe.symbol === symbol) probe = null;
     }
   }
 
@@ -305,12 +332,20 @@ for await (const line of rl) {
     const medianRet12 = [...signals].map((x) => x.ret12).sort((a, b) => a - b)[
       Math.floor(signals.length / 2)
     ] ?? 0;
-    const regimeCap = medianRet12 < -0.01 ? 0.35 : medianRet12 < 0 ? 0.6 : 0.97;
+    const regimeCap = medianRet12 < -0.01 ? 0.15 : medianRet12 < 0 ? 0.6 : 0.97;
     exposure = Math.min(0.97, regimeCap, exposure);
+    // Portfolio drawdown guard against the 25% guardrail: halve exposure
+    // past 8% drawdown from the equity high-water mark, near-cash past
+    // 15%, so a bad final tape cannot compound into a guardrail breach.
+    const drawdown = equityPeak > 0 ? 1 - equityUsd / equityPeak : 0;
+    if (drawdown > 0.15) exposure *= 0.15;
+    else if (drawdown > 0.08) exposure *= 0.5;
 
-    // Softmax over scores, then cap-and-redistribute under the weight cap.
+    // Softmax over scores scaled by inverse volatility (a calmer name
+    // carries more of the same conviction per unit of risk), then
+    // cap-and-redistribute under the weight cap.
     const top = pool[0]!.score;
-    let weights = pool.map((s) => Math.exp(0.8 * (s.score - top)));
+    let weights = pool.map((s) => Math.exp(0.8 * (s.score - top)) * (0.004 / s.vol));
     const total = weights.reduce((a, b) => a + b, 0);
     weights = weights.map((w) => (w / total) * exposure);
     for (let pass = 0; pass < 4; pass++) {
@@ -322,7 +357,8 @@ for await (const line of rl) {
         return w;
       });
       if (excess <= 1e-9 || room <= 0) break;
-      weights = weights.map((w) => (w >= WEIGHT_CAP ? w : w + excess * ((WEIGHT_CAP - w) / room)));
+      const move = Math.min(excess, room);
+      weights = weights.map((w) => (w >= WEIGHT_CAP ? w : w + move * ((WEIGHT_CAP - w) / room)));
     }
     pool.forEach((s, i) => {
       // Staged entry: a name held for under six hours may only reach
@@ -344,7 +380,9 @@ for await (const line of rl) {
     const targetUsd = (targets.get(symbol) ?? 0) * equityUsd;
     const excessUsd = position.valueUsd - targetUsd;
     const age = seq - (heldSince.get(symbol) ?? seq);
-    if (seq % 3 === 0 && excessUsd > Math.max(DEADBAND * equityUsd, MIN_ORDER_USD) && age >= MIN_HOLD_BARS) {
+    const dust = targetUsd === 0 && position.valueUsd >= 2;
+    if (seq % 6 === 0 && age >= MIN_HOLD_BARS &&
+        (excessUsd > Math.max(DEADBAND * equityUsd, MIN_ORDER_USD) || dust)) {
       if (orders.some((o) => o.side === "sell" && o.symbol === symbol)) continue;
       const fraction = Math.min(1, excessUsd / position.valueUsd);
       const qty = BigInt(Math.floor(Number(position.qtyRaw) * fraction));
@@ -362,11 +400,11 @@ for await (const line of rl) {
   // so rotations complete next bar; the exposure ramp keeps a cash buffer
   // that makes that mostly painless.)
   let cashLeft = cashUsd * 0.995;
-  // Rebalance buys on a three-bar cadence as well: hourly target weights
+  // Rebalance buys on a six-bar cadence as well: hourly target weights
   // jitter far more than the underlying trend moves, and every jitter
   // trade pays fee + slippage + impact on both sides. Stops and signal
   // exits above still act on any bar.
-  for (const signal of seq % 3 === 0 ? pool : []) {
+  for (const signal of seq % 6 === 0 ? pool : []) {
     const targetUsd = (targets.get(signal.symbol) ?? 0) * equityUsd;
     const currentUsd = held.get(signal.symbol)?.valueUsd ?? 0;
     const wantUsd = targetUsd - currentUsd;
@@ -396,17 +434,26 @@ for await (const line of rl) {
     // Least-bad name the strategy is not already trading, preferring calm
     // ones when every score is negative. Keeping the probe in a name of
     // its own avoids merged-position and same-bar weight-cap surprises.
-    const free = signals.filter((x) => !held.has(x.symbol) && !targets.has(x.symbol));
-    const candidates = free.length > 0 ? free : signals;
-    const calm = [...candidates].sort((a, b) => a.vol - b.vol)[0]!;
-    const pick = candidates[0]!.score > -0.5 ? candidates[0]! : calm;
-    const buyId = nextId("probe-buy-");
-    orders.push({
-      side: "buy", client_id: buyId, symbol: pick.symbol,
-      notional_quote_units: String(PROBE_USD * 1_000_000),
-      max_slippage_bps: BUY_SLIP_BPS,
-    });
-    probe = { symbol: pick.symbol, qtyRaw: null, sellAtSeq: seq + 3, buyId };
+    // Same gates as a strategy buy: weight-cap room, not exiting, and not
+    // in cooldown, so a probe can never breach the cap or re-enter a
+    // name that was just stopped out.
+    const eligible = signals.filter((x) =>
+      !exiting.has(x.symbol) &&
+      (cooldownUntil.get(x.symbol) ?? -1) <= seq &&
+      WEIGHT_CAP * equityUsd - (held.get(x.symbol)?.valueUsd ?? 0) >= PROBE_USD);
+    const free = eligible.filter((x) => !held.has(x.symbol) && !targets.has(x.symbol));
+    const candidates = free.length > 0 ? free : eligible;
+    if (candidates.length > 0) {
+      const calm = [...candidates].sort((a, b) => a.vol - b.vol)[0]!;
+      const pick = candidates[0]!.score > -0.5 ? candidates[0]! : calm;
+      const buyId = nextId("probe-buy-");
+      orders.push({
+        side: "buy", client_id: buyId, symbol: pick.symbol,
+        notional_quote_units: String(PROBE_USD * 1_000_000),
+        max_slippage_bps: BUY_SLIP_BPS,
+      });
+      probe = { symbol: pick.symbol, qtyRaw: null, sellAtSeq: seq + 3, buyId, sellId: null };
+    }
   }
 
   reply();

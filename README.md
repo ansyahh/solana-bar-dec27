@@ -14,7 +14,8 @@ Strategy in brief: volatility-scaled multi-horizon (3/6/12/24h) momentum
 scores with an absolute entry gate and trend confirmation, total exposure
 scaled by breadth of strength and capped by a market-regime filter,
 concentration in the top four names under the 25% weight cap with staged
-entries, hysteresis plus a three-bar rebalance cadence to limit fee churn,
+entries, hysteresis plus a six-bar rebalance cadence to limit fee churn, a portfolio
+drawdown guard that cuts exposure past 8%/15% from the equity high-water mark,
 hard/trailing/signal exits with cooldowns, and tiny scheduled probe
 round-trips so the minimum-trade guardrail is met even in a tape too poor
 to trade for real. No clock, randomness, network, or environment access:
